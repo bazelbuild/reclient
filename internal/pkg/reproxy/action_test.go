@@ -42,6 +42,7 @@ import (
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/outerr"
+	"github.com/google/go-cmp/cmp"
 )
 
 // TestDownloadRegex verifies that --download_regex controls which files to download from output list.
@@ -587,5 +588,288 @@ func TestGetCachedResult(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEnsureWorkingDirInput(t *testing.T) {
+	// Nil InputSpec should be a safe no-op.
+	ensureWorkingDirInput(nil, "", filepath.Join("out", "default"), false, nil)
+
+	outDefault := filepath.Join("out", "default")
+	outDefaultUpper := filepath.Join("out", "Default")
+	outDefaultGen := filepath.Join("out", "default", "gen")
+	outDefaultSibling := filepath.Join("out", "default2", "gen")
+
+	tests := []struct {
+		name            string
+		workingDir      string
+		caseInsensitive bool
+		existing        []*command.VirtualInput
+		want            []*command.VirtualInput
+	}{
+		{
+			name:       "empty working dir",
+			workingDir: "",
+		},
+		{
+			name:       "dot working dir",
+			workingDir: ".",
+		},
+		{
+			name:       "cleaned dot working dir",
+			workingDir: "a" + string(filepath.Separator) + "..",
+		},
+		{
+			name:       "parent traversal working dir",
+			workingDir: filepath.Join("..", "outside"),
+		},
+		{
+			name:       "absolute working dir",
+			workingDir: filepath.Join(string(filepath.Separator), "abs", "dir"),
+		},
+		{
+			name:       "single segment working dir",
+			workingDir: "out",
+			want:       []*command.VirtualInput{{Path: "out", IsEmptyDirectory: true}},
+		},
+		{
+			name:       "nested working dir with trailing separator",
+			workingDir: outDefault + string(filepath.Separator),
+			want:       []*command.VirtualInput{{Path: outDefault, IsEmptyDirectory: true}},
+		},
+		{
+			name:       "already present as exact virtual input",
+			workingDir: outDefault,
+			existing:   []*command.VirtualInput{{Path: outDefault, IsEmptyDirectory: true}},
+			want:       []*command.VirtualInput{{Path: outDefault, IsEmptyDirectory: true}},
+		},
+		{
+			name:       "already covered by descendant virtual input",
+			workingDir: outDefault,
+			existing:   []*command.VirtualInput{{Path: outDefaultGen, IsEmptyDirectory: true}},
+			want:       []*command.VirtualInput{{Path: outDefaultGen, IsEmptyDirectory: true}},
+		},
+		{
+			name:            "case-insensitive exact match",
+			workingDir:      outDefaultUpper,
+			caseInsensitive: true,
+			existing:        []*command.VirtualInput{{Path: outDefault, IsEmptyDirectory: true}},
+			want:            []*command.VirtualInput{{Path: outDefault, IsEmptyDirectory: true}},
+		},
+		{
+			name:            "case-insensitive descendant match",
+			workingDir:      outDefaultUpper,
+			caseInsensitive: true,
+			existing:        []*command.VirtualInput{{Path: outDefaultGen, IsEmptyDirectory: true}},
+			want:            []*command.VirtualInput{{Path: outDefaultGen, IsEmptyDirectory: true}},
+		},
+		{
+			name:            "case-insensitive sibling sharing prefix not matched",
+			workingDir:      outDefaultUpper,
+			caseInsensitive: true,
+			existing:        []*command.VirtualInput{{Path: outDefaultSibling, IsEmptyDirectory: true}},
+			want: []*command.VirtualInput{
+				{Path: outDefaultSibling, IsEmptyDirectory: true},
+				{Path: outDefaultUpper, IsEmptyDirectory: true},
+			},
+		},
+		{
+			name:            "case-sensitive differs in case",
+			workingDir:      outDefaultUpper,
+			caseInsensitive: false,
+			existing:        []*command.VirtualInput{{Path: outDefaultGen, IsEmptyDirectory: true}},
+			want: []*command.VirtualInput{
+				{Path: outDefaultGen, IsEmptyDirectory: true},
+				{Path: outDefaultUpper, IsEmptyDirectory: true},
+			},
+		},
+		{
+			name:       "not covered by sibling sharing prefix",
+			workingDir: outDefault,
+			existing:   []*command.VirtualInput{{Path: outDefaultSibling, IsEmptyDirectory: true}},
+			want: []*command.VirtualInput{
+				{Path: outDefaultSibling, IsEmptyDirectory: true},
+				{Path: outDefault, IsEmptyDirectory: true},
+			},
+		},
+		{
+			name:       "not covered by virtual input cleaning to parent",
+			workingDir: outDefault,
+			existing:   []*command.VirtualInput{{Path: outDefault + string(filepath.Separator) + "..", IsEmptyDirectory: true}},
+			want: []*command.VirtualInput{
+				{Path: outDefault + string(filepath.Separator) + "..", IsEmptyDirectory: true},
+				{Path: outDefault, IsEmptyDirectory: true},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			is := &command.InputSpec{
+				VirtualInputs: append([]*command.VirtualInput(nil), tc.existing...),
+			}
+			ensureWorkingDirInput(is, "", tc.workingDir, tc.caseInsensitive, nil)
+			if diff := cmp.Diff(tc.want, is.VirtualInputs); diff != "" {
+				t.Errorf("ensureWorkingDirInput(%q) VirtualInputs diff (-want +got):\n%s", tc.workingDir, diff)
+			}
+		})
+	}
+}
+
+func TestEnsureWorkingDirInput_PreserveSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outside, "default"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "real_out", "default"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "out_ext")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real_out", filepath.Join(root, "out_int")); err != nil {
+		t.Fatal(err)
+	}
+	fmc := filemetadata.NewSingleFlightCache()
+
+	tests := []struct {
+		name       string
+		workingDir string
+		behavior   command.SymlinkBehaviorType
+		cache      filemetadata.Cache
+		want       []*command.VirtualInput
+	}{
+		{
+			name:       "preserve skips symlink ancestor outside exec root (with cache)",
+			workingDir: filepath.Join("out_ext", "default"),
+			behavior:   command.PreserveSymlink,
+			cache:      fmc,
+		},
+		{
+			name:       "preserve skips symlink ancestor outside exec root (no cache)",
+			workingDir: filepath.Join("out_ext", "default"),
+			behavior:   command.PreserveSymlink,
+		},
+		{
+			name:       "preserve skips symlink ancestor inside exec root",
+			workingDir: filepath.Join("out_int", "default"),
+			behavior:   command.PreserveSymlink,
+			cache:      fmc,
+		},
+		{
+			name:       "preserve keeps real directory ancestor",
+			workingDir: filepath.Join("real_out", "default"),
+			behavior:   command.PreserveSymlink,
+			cache:      fmc,
+			want:       []*command.VirtualInput{{Path: filepath.Join("real_out", "default"), IsEmptyDirectory: true}},
+		},
+		{
+			name:       "default symlink behavior keeps symlink ancestor",
+			workingDir: filepath.Join("out_ext", "default"),
+			behavior:   command.UnspecifiedSymlinkBehavior,
+			cache:      fmc,
+			want:       []*command.VirtualInput{{Path: filepath.Join("out_ext", "default"), IsEmptyDirectory: true}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			is := &command.InputSpec{SymlinkBehavior: tc.behavior}
+			ensureWorkingDirInput(is, root, tc.workingDir, false, tc.cache)
+			if diff := cmp.Diff(tc.want, is.VirtualInputs); diff != "" {
+				t.Errorf("ensureWorkingDirInput(%q) VirtualInputs diff (-want +got):\n%s", tc.workingDir, diff)
+			}
+		})
+	}
+}
+
+func TestEnsureWorkingDirInput_MerkleTree(t *testing.T) {
+	ctx := context.Background()
+	env, cleanup := fakes.NewTestEnv(t)
+	t.Cleanup(cleanup)
+
+	// Build a reference exec root with a real empty canonical working dir and a source file.
+	canonWD := toRemoteWorkingDir(filepath.Join("out", "a"))
+	refRoot := t.TempDir()
+	execroot.AddFiles(t, refRoot, []string{"src.cc"})
+	if err := os.MkdirAll(filepath.Join(refRoot, canonWD), 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", canonWD, err)
+	}
+	wantCanonDg, _, wantCanonStats, err := env.Client.GrpcClient.ComputeMerkleTree(
+		ctx, refRoot, "", "", &command.InputSpec{Inputs: []string{"src.cc", canonWD}}, filemetadata.NewNoopCache())
+	if err != nil {
+		t.Fatalf("ComputeMerkleTree(ref) failed: %v", err)
+	}
+
+	// Canonicalized actions from distinct same-depth working dirs with no inputs under them
+	// should produce the exact same input root containing the empty canonical working dir.
+	for _, wd := range []string{filepath.Join("out", "a"), filepath.Join("out", "b")} {
+		root := t.TempDir()
+		execroot.AddFiles(t, root, []string{"src.cc"})
+		is := &command.InputSpec{Inputs: []string{"src.cc"}}
+		ensureWorkingDirInput(is, root, wd, false, nil)
+		gotDg, _, gotStats, err := env.Client.GrpcClient.ComputeMerkleTree(
+			ctx, root, wd, toRemoteWorkingDir(wd), is, filemetadata.NewNoopCache())
+		if err != nil {
+			t.Fatalf("ComputeMerkleTree(wd=%q) failed: %v", wd, err)
+		}
+		if gotDg != wantCanonDg {
+			t.Errorf("canonical root digest for wd=%q = %v, want %v", wd, gotDg, wantCanonDg)
+		}
+		if gotStats.InputDirectories != wantCanonStats.InputDirectories {
+			t.Errorf("InputDirectories for wd=%q = %d, want %d", wd, gotStats.InputDirectories, wantCanonStats.InputDirectories)
+		}
+	}
+
+	// Non-canonicalized action includes the empty local working dir path.
+	wd := filepath.Join("out", "a")
+	nonCanonRef := t.TempDir()
+	execroot.AddFiles(t, nonCanonRef, []string{"src.cc"})
+	if err := os.MkdirAll(filepath.Join(nonCanonRef, wd), 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", wd, err)
+	}
+	wantNonCanonDg, _, _, err := env.Client.GrpcClient.ComputeMerkleTree(
+		ctx, nonCanonRef, "", "", &command.InputSpec{Inputs: []string{"src.cc", wd}}, filemetadata.NewNoopCache())
+	if err != nil {
+		t.Fatalf("ComputeMerkleTree(nonCanonRef) failed: %v", err)
+	}
+	nonCanonRoot := t.TempDir()
+	execroot.AddFiles(t, nonCanonRoot, []string{"src.cc"})
+	nonCanonSpec := &command.InputSpec{Inputs: []string{"src.cc"}}
+	ensureWorkingDirInput(nonCanonSpec, nonCanonRoot, wd, false, nil)
+	gotNonCanonDg, _, _, err := env.Client.GrpcClient.ComputeMerkleTree(
+		ctx, nonCanonRoot, wd, "", nonCanonSpec, filemetadata.NewNoopCache())
+	if err != nil {
+		t.Fatalf("ComputeMerkleTree(nonCanon) failed: %v", err)
+	}
+	if gotNonCanonDg != wantNonCanonDg {
+		t.Errorf("non-canonical root digest = %v, want %v", gotNonCanonDg, wantNonCanonDg)
+	}
+
+	// When an input file already lives under workingDir, the input root digest is unchanged.
+	genHeader := filepath.Join(wd, "gen", "foo.h")
+	withInputRoot := t.TempDir()
+	execroot.AddFiles(t, withInputRoot, []string{"src.cc", genHeader})
+	baseDg, _, baseStats, err := env.Client.GrpcClient.ComputeMerkleTree(
+		ctx, withInputRoot, wd, toRemoteWorkingDir(wd), &command.InputSpec{Inputs: []string{"src.cc", genHeader}}, filemetadata.NewNoopCache())
+	if err != nil {
+		t.Fatalf("ComputeMerkleTree(base) failed: %v", err)
+	}
+	withVISpec := &command.InputSpec{Inputs: []string{"src.cc", genHeader}}
+	ensureWorkingDirInput(withVISpec, withInputRoot, wd, false, nil)
+	gotWithVIDg, _, gotWithVIStats, err := env.Client.GrpcClient.ComputeMerkleTree(
+		ctx, withInputRoot, wd, toRemoteWorkingDir(wd), withVISpec, filemetadata.NewNoopCache())
+	if err != nil {
+		t.Fatalf("ComputeMerkleTree(withVI) failed: %v", err)
+	}
+	if gotWithVIDg != baseDg {
+		t.Errorf("root digest with existing input under wd = %v, want unchanged %v", gotWithVIDg, baseDg)
+	}
+	if gotWithVIStats.InputDirectories != baseStats.InputDirectories {
+		t.Errorf("InputDirectories with existing input under wd = %d, want unchanged %d", gotWithVIStats.InputDirectories, baseStats.InputDirectories)
 	}
 }

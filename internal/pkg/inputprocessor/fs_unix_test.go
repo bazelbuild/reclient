@@ -87,3 +87,13 @@ func TestNormalize(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeWorkingDir(t *testing.T) {
+	execRoot := t.TempDir()
+	if got := NormalizeWorkingDir(execRoot, "out/Default", false); got != "out/Default" {
+		t.Errorf("NormalizeWorkingDir() = %q, want %q", got, "out/Default")
+	}
+	if IsCaseInsensitiveTarget(false) || IsCaseInsensitiveTarget(true) {
+		t.Errorf("IsCaseInsensitiveTarget() = true, want false on Unix")
+	}
+}

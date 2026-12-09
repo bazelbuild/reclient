@@ -155,3 +155,45 @@ func TestNormalize(t *testing.T) {
 	}
 
 }
+
+func TestNormalizeWorkingDir(t *testing.T) {
+	execRoot := t.TempDir()
+	onDisk := filepath.Join("Out", "Default")
+	if err := os.MkdirAll(filepath.Join(execRoot, onDisk), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lower := filepath.Join("out", "default")
+	outside := filepath.Join("..", "outside")
+	missing := filepath.Join("out", "missing")
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		cross bool
+		want  string
+	}{
+		{name: "normalizes casing", input: lower, want: onDisk},
+		{name: "cross leaves unchanged", input: lower, cross: true, want: lower},
+		{name: "empty unchanged", input: "", want: ""},
+		{name: "dot unchanged", input: ".", want: "."},
+		{name: "non-local unchanged", input: outside, want: outside},
+		{name: "missing unchanged", input: missing, want: missing},
+	} {
+		if got := NormalizeWorkingDir(execRoot, tc.input, tc.cross); got != tc.want {
+			t.Errorf("%s: NormalizeWorkingDir(%q, cross=%v) = %q, want %q", tc.name, tc.input, tc.cross, got, tc.want)
+		}
+	}
+	// Verify resolved working directories are cached across repeated calls.
+	if err := os.RemoveAll(filepath.Join(execRoot, onDisk)); err != nil {
+		t.Fatal(err)
+	}
+	if got := NormalizeWorkingDir(execRoot+string(filepath.Separator), lower, false); got != onDisk {
+		t.Errorf("cached NormalizeWorkingDir(%q, cross=false) = %q, want %q", lower, got, onDisk)
+	}
+	if !IsCaseInsensitiveTarget(false) {
+		t.Errorf("IsCaseInsensitiveTarget(false) = false, want true")
+	}
+	if IsCaseInsensitiveTarget(true) {
+		t.Errorf("IsCaseInsensitiveTarget(true) = true, want false")
+	}
+}

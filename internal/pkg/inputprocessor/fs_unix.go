@@ -34,3 +34,14 @@ func (pathNormalizer) normalize(execRoot, pathname string) (string, error) {
 	_, err := os.Stat(filepath.Join(execRoot, f))
 	return f, err
 }
+
+// NormalizeWorkingDir returns workingDir unchanged on case-sensitive platforms.
+func NormalizeWorkingDir(_, workingDir string, _ bool) string {
+	return workingDir
+}
+
+// IsCaseInsensitiveTarget reports whether input paths are treated as
+// case-insensitive for the given host/target configuration.
+func IsCaseInsensitiveTarget(_ bool) bool {
+	return false
+}

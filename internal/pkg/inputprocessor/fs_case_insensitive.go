@@ -212,3 +212,40 @@ func (p pathNormalizerCross) normalize(execRoot, pathname string) (string, error
 	}
 	return filepath.Join(dir, base), err
 }
+
+type workingDirCacheKey struct {
+	execRoot string
+	wd       string
+}
+
+var workingDirCache sync.Map // map[workingDirCacheKey]string
+
+// NormalizeWorkingDir normalizes workingDir to its on-disk casing on
+// case-insensitive hosts when not cross-compiling for a case-sensitive worker.
+// Returns workingDir unchanged if it is empty, root, non-local, or cannot be
+// resolved on disk.
+func NormalizeWorkingDir(execRoot, workingDir string, cross bool) string {
+	if cross || execRoot == "" || workingDir == "" {
+		return workingDir
+	}
+	wd := filepath.Clean(workingDir)
+	if wd == "." || !filepath.IsLocal(wd) {
+		return workingDir
+	}
+	key := workingDirCacheKey{execRoot: filepath.Clean(execRoot), wd: wd}
+	if v, ok := workingDirCache.Load(key); ok {
+		return v.(string)
+	}
+	norm, err := newPathNormalizer(false).normalize(execRoot, wd)
+	if err != nil || norm == "" {
+		return workingDir
+	}
+	workingDirCache.Store(key, norm)
+	return norm
+}
+
+// IsCaseInsensitiveTarget reports whether input paths are treated as
+// case-insensitive for the given host/target configuration.
+func IsCaseInsensitiveTarget(cross bool) bool {
+	return !cross
+}

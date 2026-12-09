@@ -29,6 +29,7 @@ import (
 
 	"github.com/bazelbuild/reclient/internal/pkg/deps"
 	"github.com/bazelbuild/reclient/internal/pkg/event"
+	iproc "github.com/bazelbuild/reclient/internal/pkg/inputprocessor"
 	"github.com/bazelbuild/reclient/internal/pkg/logger"
 	"github.com/bazelbuild/reclient/internal/pkg/pathtranslator"
 	"github.com/bazelbuild/reclient/pkg/inputprocessor"
@@ -791,6 +792,8 @@ func (a *action) cacheLocal() {
 }
 
 func (a *action) populateCommandIO(ctx context.Context, ip *inputprocessor.InputProcessor) error {
+	origWD := a.cmd.WorkingDir
+	a.cmd.WorkingDir = iproc.NormalizeWorkingDir(a.cmd.ExecRoot, a.cmd.WorkingDir, a.windowsCross)
 	options := &inputprocessor.ProcessInputsOptions{
 		ExecutionID:     a.cmd.Identifiers.ExecutionID,
 		Cmd:             a.cmd.Args,
@@ -812,8 +815,17 @@ func (a *action) populateCommandIO(ctx context.Context, ip *inputprocessor.Input
 	}
 	log.V(2).Infof("%v: ProcessInputs returned, inputs: %+v, outputs: %+v", a.cmd.Identifiers.ExecutionID, cmdIO.InputSpec, append(cmdIO.OutputFiles, cmdIO.OutputDirectories...))
 	a.cmd.InputSpec = cmdIO.InputSpec
-	a.cmd.OutputFiles = pathtranslator.ListRelToWorkingDir(options.ExecRoot, options.WorkingDir, dedup(append(a.cmd.OutputFiles, cmdIO.OutputFiles...)))
-	a.cmd.OutputDirs = pathtranslator.ListRelToWorkingDir(options.ExecRoot, options.WorkingDir, dedup(append(a.cmd.OutputDirs, cmdIO.OutputDirectories...)))
+	ensureWorkingDirInput(a.cmd.InputSpec, a.cmd.ExecRoot, a.cmd.WorkingDir, iproc.IsCaseInsensitiveTarget(a.windowsCross), a.fmc)
+	// Relativize caller-supplied outputs against origWD (matching their
+	// original casing) and inferred outputs against the normalized WorkingDir.
+	a.cmd.OutputFiles = dedup(append(
+		pathtranslator.ListRelToWorkingDir(options.ExecRoot, origWD, a.cmd.OutputFiles),
+		pathtranslator.ListRelToWorkingDir(options.ExecRoot, options.WorkingDir, cmdIO.OutputFiles)...,
+	))
+	a.cmd.OutputDirs = dedup(append(
+		pathtranslator.ListRelToWorkingDir(options.ExecRoot, origWD, a.cmd.OutputDirs),
+		pathtranslator.ListRelToWorkingDir(options.ExecRoot, options.WorkingDir, cmdIO.OutputDirectories)...,
+	))
 	if a.windowsCross {
 		a.cmd.WorkingDir = filepath.ToSlash(a.cmd.WorkingDir)
 		a.cmd.RemoteWorkingDir = filepath.ToSlash(a.cmd.RemoteWorkingDir)
@@ -834,6 +846,72 @@ func (a *action) populateCommandIO(ctx context.Context, ip *inputprocessor.Input
 	}
 	log.V(2).Infof("%v: InputSpec: %+v, outputs: %+v", a.cmd.Identifiers.ExecutionID, a.cmd.InputSpec, append(a.cmd.OutputFiles, a.cmd.OutputDirs...))
 	return nil
+}
+
+// ensureWorkingDirInput adds workingDir as an empty directory virtual input
+// when it is a non-root relative path under the exec root and is not already
+// covered by an existing virtual input. REAPI requires Command.working_directory
+// to exist in the input tree, and ComputeMerkleTree maps this path to
+// RemoteWorkingDir when working directory canonicalization is enabled.
+func ensureWorkingDirInput(is *command.InputSpec, execRoot, workingDir string, caseInsensitive bool, fmc filemetadata.Cache) {
+	if is == nil || workingDir == "" {
+		return
+	}
+	wd := filepath.Clean(workingDir)
+	if wd == "." || !filepath.IsLocal(wd) {
+		return
+	}
+	// Under PreserveSymlink, ComputeMerkleTree calls evalParentSymlinks on
+	// VirtualInputs (with MaterializeOutsideExecRoot=false), which fails for
+	// symlinked ancestors pointing outside execRoot and breaks RemoteWorkingDir
+	// mapping for in-tree symlinked ancestors.
+	if is.SymlinkBehavior == command.PreserveSymlink && hasSymlinkAncestor(execRoot, wd, fmc) {
+		return
+	}
+	cmpWD := wd
+	if caseInsensitive {
+		cmpWD = strings.ToLower(wd)
+	}
+	prefix := cmpWD + string(filepath.Separator)
+	for _, vi := range is.VirtualInputs {
+		if vi == nil || vi.Path == "" {
+			continue
+		}
+		p := filepath.Clean(vi.Path)
+		if caseInsensitive {
+			p = strings.ToLower(p)
+		}
+		if p == cmpWD || strings.HasPrefix(p, prefix) {
+			return
+		}
+	}
+	is.VirtualInputs = append(is.VirtualInputs, &command.VirtualInput{
+		Path:             wd,
+		IsEmptyDirectory: true,
+	})
+}
+
+// hasSymlinkAncestor reports whether any strict ancestor directory of relPath
+// under execRoot is a symlink. relPath must be a clean, local relative path.
+func hasSymlinkAncestor(execRoot, relPath string, fmc filemetadata.Cache) bool {
+	if execRoot == "" {
+		return false
+	}
+	segs := strings.Split(relPath, string(filepath.Separator))
+	cur := execRoot
+	for _, seg := range segs[:len(segs)-1] {
+		cur = filepath.Join(cur, seg)
+		if fmc != nil {
+			if md := fmc.Get(cur); md != nil && md.Symlink != nil {
+				return true
+			}
+			continue
+		}
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *action) addDepsFileOutput() {

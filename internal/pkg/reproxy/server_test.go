@@ -333,7 +333,8 @@ func TestRemote_CanonicalWorkingDir(t *testing.T) {
 		WorkingDir:       wd,
 		RemoteWorkingDir: toRemoteWorkingDir(wd),
 		InputSpec: &command.InputSpec{
-			Inputs: []string{"foo.h", "bar.h", executablePath},
+			Inputs:        []string{"foo.h", "bar.h", executablePath},
+			VirtualInputs: []*command.VirtualInput{{Path: wd, IsEmptyDirectory: true}},
 		},
 		OutputFiles: []string{abOutPath},
 	}
@@ -392,7 +393,7 @@ func TestRemote_CanonicalWorkingDir(t *testing.T) {
 		RemoteMetadata: &lpb.RemoteMetadata{
 			Result:              &cpb.CommandResult{Status: cpb.CommandResultStatus_CACHE_HIT},
 			NumInputFiles:       3,
-			NumInputDirectories: 1,
+			NumInputDirectories: 3,
 			NumOutputFiles:      1,
 			TotalOutputBytes:    12, // "output" + "stderr"
 			OutputFileDigests: map[string]string{
@@ -508,7 +509,8 @@ func TestRemote_WinCross_CanonicalWorkingDir(t *testing.T) {
 		WorkingDir:       filepath.ToSlash(wd),
 		RemoteWorkingDir: filepath.ToSlash(toRemoteWorkingDir(wd)),
 		InputSpec: &command.InputSpec{
-			Inputs: []string{"foo.h", "bar.h", executablePath},
+			Inputs:        []string{"foo.h", "bar.h", executablePath},
+			VirtualInputs: []*command.VirtualInput{{Path: wd, IsEmptyDirectory: true}},
 		},
 		OutputFiles: []string{filepath.ToSlash(abOutPath)},
 		Platform: map[string]string{
@@ -569,7 +571,7 @@ func TestRemote_WinCross_CanonicalWorkingDir(t *testing.T) {
 		RemoteMetadata: &lpb.RemoteMetadata{
 			Result:              &cpb.CommandResult{Status: cpb.CommandResultStatus_CACHE_HIT},
 			NumInputFiles:       3,
-			NumInputDirectories: 1,
+			NumInputDirectories: 3,
 			NumOutputFiles:      1,
 			TotalOutputBytes:    12, // "output" + "stderr"
 			OutputFileDigests: map[string]string{
@@ -1682,7 +1684,7 @@ func TestLERCNoDeps_CanonicalWorkingDir(t *testing.T) {
 	wantCmd := &command.Command{
 		Identifiers:      &command.Identifiers{},
 		Args:             cmdArgs,
-		InputSpec:        &command.InputSpec{},
+		InputSpec:        &command.InputSpec{VirtualInputs: []*command.VirtualInput{{Path: wd, IsEmptyDirectory: true}}},
 		ExecRoot:         env.ExecRoot,
 		WorkingDir:       wd,
 		RemoteWorkingDir: toRemoteWorkingDir(wd),
@@ -1696,7 +1698,7 @@ func TestLERCNoDeps_CanonicalWorkingDir(t *testing.T) {
 			Result:           &cpb.CommandResult{Status: cpb.CommandResultStatus_SUCCESS},
 			CompletionStatus: lpb.CompletionStatus_STATUS_LOCAL_EXECUTION,
 			RemoteMetadata: &lpb.RemoteMetadata{
-				NumInputDirectories: 1,
+				NumInputDirectories: 3,
 				NumOutputFiles:      1,
 				TotalOutputBytes:    int64(len(wantOutput)),
 				OutputFileDigests:   map[string]string{filepath.Clean(abOutPath): outDg.String()},
@@ -1718,7 +1720,7 @@ func TestLERCNoDeps_CanonicalWorkingDir(t *testing.T) {
 			RemoteMetadata: &lpb.RemoteMetadata{
 				Result:              &cpb.CommandResult{Status: cpb.CommandResultStatus_CACHE_HIT},
 				CacheHit:            true,
-				NumInputDirectories: 1,
+				NumInputDirectories: 3,
 				NumOutputFiles:      1,
 				TotalOutputBytes:    int64(len(wantOutput)),
 				OutputFileDigests:   map[string]string{filepath.Clean(abOutPath): outDg.String()},
@@ -5383,7 +5385,7 @@ func TestRacingRemoteWins_RelativeWorkingDir(t *testing.T) {
 		Identifiers: &command.Identifiers{},
 		Args:        cmdArgs,
 		ExecRoot:    env.ExecRoot,
-		InputSpec:   &command.InputSpec{},
+		InputSpec:   &command.InputSpec{VirtualInputs: []*command.VirtualInput{{Path: wd, IsEmptyDirectory: true}}},
 		OutputFiles: []string{abOutPath},
 		WorkingDir:  wd,
 	}
@@ -5430,7 +5432,7 @@ func TestRacingRemoteWins_RelativeWorkingDir(t *testing.T) {
 			},
 			RemoteMetadata: &lpb.RemoteMetadata{
 				Result:              &cpb.CommandResult{Status: cpb.CommandResultStatus_SUCCESS},
-				NumInputDirectories: 1,
+				NumInputDirectories: 2,
 				NumOutputFiles:      1,
 				TotalOutputBytes:    int64(len(wantOutput) + len("Done")),
 				OutputFileDigests: map[string]string{
@@ -5873,7 +5875,7 @@ func TestRacingHoldoffCacheWins_CanonicalWorkingDir(t *testing.T) {
 		ExecRoot:         env.ExecRoot,
 		WorkingDir:       wd,
 		RemoteWorkingDir: toRemoteWorkingDir(wd),
-		InputSpec:        &command.InputSpec{},
+		InputSpec:        &command.InputSpec{VirtualInputs: []*command.VirtualInput{{Path: wd, IsEmptyDirectory: true}}},
 		OutputFiles:      []string{abOutPath},
 	}
 	setPlatformOSFamily(cmd)
@@ -5920,7 +5922,7 @@ func TestRacingHoldoffCacheWins_CanonicalWorkingDir(t *testing.T) {
 			},
 			RemoteMetadata: &lpb.RemoteMetadata{
 				Result:              &cpb.CommandResult{Status: cpb.CommandResultStatus_CACHE_HIT},
-				NumInputDirectories: 1,
+				NumInputDirectories: 3,
 				NumOutputFiles:      1,
 				TotalOutputBytes:    int64(len(wantOutput)),
 				OutputFileDigests: map[string]string{
