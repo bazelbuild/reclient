@@ -311,6 +311,14 @@ should be normalized, and should have one path per line.
 A comma-separated list of paths to input files (rsp files). Useful for cases
 where the use of the -input flag produces excessively long command-lines.
 
+**`-virtual_inputs_list_paths (comma-separated paths)`**
+
+Paths to files that contain one `-virtual_inputs` entry per line. Each entry
+has the form `path=<path>,digest=<hash>/<size>[,mtime=<ns>][,filemode=<mode>]`.
+Each entry's `path` is relative to `exec_root`. List files can use absolute
+paths or paths relative to rewrapper's working directory. Rewrapper ignores
+blank lines and appends the file entries to the entries from `-virtual_inputs`.
+
 **`-output_files (comma-separated file paths)`**
 
 A comma-separated list of paths where output files from the command will be
