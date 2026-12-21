@@ -16,7 +16,9 @@ package rewrapper
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,11 +38,13 @@ import (
 )
 
 type proxyStub struct {
-	req *ppb.RunRequest
-	err error
+	req   *ppb.RunRequest
+	calls int
+	err   error
 }
 
 func (s *proxyStub) RunCommand(_ context.Context, req *ppb.RunRequest, _ ...grpc.CallOption) (*ppb.RunResponse, error) {
+	s.calls++
 	s.req = req
 	return nil, s.err
 }
@@ -377,6 +381,108 @@ func TestParseVirtualInputs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunCommandVirtualInputListPaths(t *testing.T) {
+	const hash = "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c"
+	t.Chdir(t.TempDir())
+	absolute := filepath.Join(t.TempDir(), "absolute.list")
+	for name, contents := range map[string]string{
+		"relative.list": "\r\npath=artifact with spaces,digest=" + hash + "/4,mtime=123,filemode=0755\r\n \t\r\n",
+		absolute:        "path=library,digest=" + hash + "/8",
+	} {
+		if err := os.WriteFile(name, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, inline string
+		wantInline   []*cpb.VirtualInput
+	}{
+		{name: "files only"},
+		{
+			name:       "combined with inline",
+			inline:     "path=inline,digest=" + hash + "/2",
+			wantInline: []*cpb.VirtualInput{{Path: "inline", Digest: hash + "/2"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &proxyStub{}
+			opts := &CommandOptions{
+				ExecRoot:              t.TempDir(),
+				VirtualInputs:         tc.inline,
+				VirtualInputListPaths: []string{"relative.list", absolute},
+			}
+			if _, err := RunCommand(context.Background(), time.Hour, p, []string{"cat"}, opts); err != nil {
+				t.Fatalf("RunCommand: %v", err)
+			}
+			want := append(tc.wantInline,
+				&cpb.VirtualInput{Path: "artifact with spaces", Digest: hash + "/4", Mtime: tspb.New(time.Unix(0, 123)), Filemode: 0755},
+				&cpb.VirtualInput{Path: "library", Digest: hash + "/8"},
+			)
+			if diff := cmp.Diff(want, p.req.GetCommand().GetInput().GetVirtualInputs(), protocmp.Transform()); diff != "" {
+				t.Errorf("virtual inputs (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRunCommandVirtualInputListError(t *testing.T) {
+	const valid = "path=valid,digest=b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c/4"
+	for _, tc := range []struct {
+		name, line string
+	}{
+		{"missing digest", "path=bad"},
+		{"bad digest", "path=bad,digest=not-a-digest"},
+		{"bad mode", valid + ",filemode=09"},
+		{"two entries", valid + ";" + valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			list := filepath.Join(t.TempDir(), "inputs.list")
+			if err := os.WriteFile(list, []byte(valid+"\n\n"+tc.line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			p := &proxyStub{}
+			opts := &CommandOptions{VirtualInputListPaths: []string{list}}
+			_, err := RunCommand(context.Background(), time.Hour, p, []string{"cat"}, opts)
+			if err == nil || !strings.Contains(err.Error(), list+":3:") {
+				t.Errorf("RunCommand error = %v, want the filename %q and line 3", err, list)
+			}
+			if p.calls != 0 {
+				t.Errorf("RunCommand sent %d requests after a malformed line, want 0", p.calls)
+			}
+		})
+	}
+}
+
+func TestRunCommandLargeVirtualInputList(t *testing.T) {
+	const count = 34238
+	list := filepath.Join(t.TempDir(), "inputs.list")
+	want := make([]*cpb.VirtualInput, count)
+	var contents strings.Builder
+	for i := range want {
+		name := fmt.Sprintf("inputs/%05d", i)
+		digest := fmt.Sprintf("%064x/%d", i, i+1)
+		want[i] = &cpb.VirtualInput{Path: name, Digest: digest}
+		fmt.Fprintf(&contents, "path=%s,digest=%s\n", name, digest)
+	}
+	if err := os.WriteFile(list, []byte(contents.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &proxyStub{}
+	opts := &CommandOptions{VirtualInputListPaths: []string{list}}
+	if _, err := RunCommand(context.Background(), time.Hour, p, []string{"cat"}, opts); err != nil {
+		t.Fatalf("RunCommand: %v", err)
+	}
+	got := p.req.GetCommand().GetInput().GetVirtualInputs()
+	if p.calls != 1 || len(got) != count {
+		t.Fatalf("proxy received %d requests and %d virtual inputs, want 1 request with %d inputs", p.calls, len(got), count)
+	}
+	for i, v := range got {
+		if v.GetPath() != want[i].Path || v.GetDigest() != want[i].Digest {
+			t.Fatalf("virtual input %d = %v; want %v", i, v, want[i])
+		}
 	}
 }
 

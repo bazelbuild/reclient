@@ -17,15 +17,19 @@
 package rewrapper
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bazelbuild/reclient/internal/pkg/rsp"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/retry"
 
 	"google.golang.org/grpc"
@@ -81,6 +85,7 @@ type CommandOptions struct {
 	VirtualInputs                string
 	ToolchainInputs              []string
 	InputListPaths               []string
+	VirtualInputListPaths        []string
 	OutputListPaths              []string
 	EnvVarAllowlist              []string
 	ExecTimeout                  time.Duration
@@ -145,6 +150,12 @@ func createRequest(cmd []string, opts *CommandOptions) (*ppb.RunRequest, error) 
 	virtualinputs, err := parseVirtualInputs(opts.VirtualInputs)
 	if err != nil {
 		return nil, err
+	}
+	for _, p := range opts.VirtualInputListPaths {
+		virtualinputs, err = appendVirtualInputList(virtualinputs, p)
+		if err != nil {
+			return nil, err
+		}
 	}
 	c := &cpb.Command{
 		Identifiers: &cpb.Identifiers{
@@ -232,45 +243,98 @@ func parseVirtualInputs(viFlag string) ([]*cpb.VirtualInput, error) {
 		return nil, nil
 	}
 	virtualinputs := make([]*cpb.VirtualInput, 0)
-	files := strings.Split(viFlag, ";")
-	for _, file := range files {
-		if len(file) == 0 {
+	for file := range strings.SplitSeq(viFlag, ";") {
+		if file == "" {
 			continue
 		}
-		fileProperties := strings.Split(file, ",")
-		vi := &cpb.VirtualInput{}
-		for _, fp := range fileProperties {
-			if strings.HasPrefix(fp, "path=") {
-				vi.Path = strings.TrimPrefix(fp, "path=")
-			} else if strings.HasPrefix(fp, "digest=") {
-				vi.Digest = strings.TrimPrefix(fp, "digest=")
-			} else if strings.HasPrefix(fp, "mtime=") {
-				var nanos int64
-				m := strings.TrimPrefix(fp, "mtime=")
-				if m != "" {
-					mtime, err := strconv.ParseInt(m, 10, 64)
-					if err != nil {
-						return nil, err
-					}
-					nanos = mtime
-				}
-				vi.Mtime = tspb.New(time.Unix(0, nanos).UTC())
-			} else if strings.HasPrefix(fp, "filemode=") {
-				fm := strings.TrimPrefix(fp, "filemode=")
-				if fm == "" {
-					continue
-				}
-				filemode, err := strconv.ParseInt(fm, 8, 32)
-				if err != nil {
-					return nil, err
-				}
-				vi.Filemode = uint32(filemode)
-			}
-		}
-		if vi.Path == "" || vi.Digest == "" {
-			return nil, fmt.Errorf("invalid format provided for virtual input %v. path and digest are required", file)
+		vi, err := parseVirtualInput(file)
+		if err != nil {
+			return nil, err
 		}
 		virtualinputs = append(virtualinputs, vi)
 	}
 	return virtualinputs, nil
+}
+
+func appendVirtualInputList(inputs []*cpb.VirtualInput, path string) ([]*cpb.VirtualInput, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	r := bufio.NewReader(f)
+	for line := 1; ; line++ {
+		entry, readErr := r.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return nil, fmt.Errorf("%s:%d: %w", path, line, readErr)
+		}
+		entry = strings.TrimSuffix(strings.TrimSuffix(entry, "\n"), "\r")
+		if strings.TrimSpace(entry) != "" {
+			vi, err := parseVirtualInputListEntry(entry)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+			}
+			inputs = append(inputs, vi)
+		}
+		if readErr == io.EOF {
+			return inputs, nil
+		}
+	}
+}
+
+func parseVirtualInputListEntry(entry string) (*cpb.VirtualInput, error) {
+	if strings.Contains(entry, ";") {
+		return nil, fmt.Errorf("expected one virtual input per line")
+	}
+	vi, err := parseVirtualInput(entry)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsLocal(vi.Path) {
+		return nil, fmt.Errorf("path %q must be relative to the execution root", vi.Path)
+	}
+	if _, err := digest.NewFromString(vi.Digest); err != nil {
+		return nil, err
+	}
+	return vi, nil
+}
+
+func parseVirtualInput(file string) (*cpb.VirtualInput, error) {
+	vi := &cpb.VirtualInput{}
+	for field := range strings.SplitSeq(file, ",") {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "path":
+			vi.Path = value
+		case "digest":
+			vi.Digest = value
+		case "mtime":
+			var nanos int64
+			if value != "" {
+				var err error
+				nanos, err = strconv.ParseInt(value, 10, 64)
+				if err != nil {
+					return nil, err
+				}
+			}
+			vi.Mtime = tspb.New(time.Unix(0, nanos).UTC())
+		case "filemode":
+			if value == "" {
+				continue
+			}
+			filemode, err := strconv.ParseInt(value, 8, 32)
+			if err != nil {
+				return nil, err
+			}
+			vi.Filemode = uint32(filemode)
+		}
+	}
+	if vi.Path == "" || vi.Digest == "" {
+		return nil, fmt.Errorf("invalid format provided for virtual input %v. path and digest are required", file)
+	}
+	return vi, nil
 }
