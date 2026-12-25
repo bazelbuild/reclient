@@ -316,49 +316,60 @@ func (c *BasePreprocessor) FilterInputsUnderExecRoot() {
 	// need to normalize other fields in InputSpec?
 }
 
-// FilterVirtualInputs removes virtual inputs that are not physically existing directories.
+// FilterVirtualInputs drops empty-directory entries that do not name a local directory.
 func (c *BasePreprocessor) FilterVirtualInputs() {
 	if c.actionSpec == nil || c.actionSpec.InputSpec == nil {
 		return
 	}
 
+	inputs := c.actionSpec.InputSpec.VirtualInputs
 	var filtered []*command.VirtualInput
-	for _, vi := range c.actionSpec.InputSpec.VirtualInputs {
-		virtualInputPath := vi.Path
-		isDir := false
-		path := filepath.Join(c.Options.ExecRoot, virtualInputPath)
-		if c.FileMetadataCache != nil {
-			fileMetadata := c.FileMetadataCache.Get(path)
-			isDir = fileMetadata.IsDirectory
-		} else {
-			var stat fs.FileInfo
-			var err error
-			if c.FileStatCache != nil {
-				cache, e, loaded := c.FileStatCache.Load(path)
-				if !loaded {
-					cache, e = os.Stat(path)
-					if e == nil {
-						c.FileStatCache.Store(path, cache)
-					}
-				}
-				stat = cache.(fs.FileInfo)
-				err = e
-			} else {
-				stat, err = os.Stat(path)
-			}
-			if err != nil {
-				log.Warningf("Failed to determine whether virtual input %v exists", virtualInputPath)
-			} else {
-				isDir = stat.IsDir()
-			}
+	start := 0
+	for i, vi := range inputs {
+		if !vi.IsEmptyDirectory || c.virtualInputIsDirectory(vi.Path) {
+			continue
 		}
+		// Leave the original slice alone until there is something to drop.
+		if start < i {
+			if filtered == nil {
+				filtered = make([]*command.VirtualInput, 0, len(inputs)-1)
+			}
+			filtered = append(filtered, inputs[start:i]...)
+		}
+		start = i + 1
+	}
+	if start != 0 {
+		c.actionSpec.InputSpec.VirtualInputs = append(filtered, inputs[start:]...)
+	}
+}
 
-		if (isDir && vi.IsEmptyDirectory) || !vi.IsEmptyDirectory {
-			filtered = append(filtered, vi)
-		}
+func (c *BasePreprocessor) virtualInputIsDirectory(virtualInputPath string) bool {
+	path := filepath.Join(c.Options.ExecRoot, virtualInputPath)
+	if c.FileMetadataCache != nil {
+		return c.FileMetadataCache.Get(path).IsDirectory
 	}
 
-	c.actionSpec.InputSpec.VirtualInputs = filtered
+	var stat fs.FileInfo
+	var err error
+	if c.FileStatCache != nil {
+		cached, e, loaded := c.FileStatCache.Load(path)
+		err = e
+		if !loaded {
+			stat, err = os.Stat(path)
+			if err == nil {
+				c.FileStatCache.Store(path, stat)
+			}
+		} else if err == nil {
+			stat = cached.(fs.FileInfo)
+		}
+	} else {
+		stat, err = os.Stat(path)
+	}
+	if err != nil {
+		log.Warningf("Failed to determine whether virtual input %v exists", virtualInputPath)
+		return false
+	}
+	return stat.IsDir()
 }
 
 // RewriteEnvironmentVariables makes all environment variables specified in the input spec relative
