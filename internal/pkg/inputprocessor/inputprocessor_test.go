@@ -16,12 +16,15 @@ package inputprocessor
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/bazelbuild/reclient/internal/pkg/execroot"
 
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/cache"
 	"github.com/bazelbuild/remote-apis-sdks/go/pkg/command"
+	"github.com/bazelbuild/remote-apis-sdks/go/pkg/filemetadata"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
@@ -140,5 +143,74 @@ func TestBasePreprocessor(t *testing.T) {
 				t.Errorf("Compute() returned diff in ActionSpec, (-want +got): %s", diff)
 			}
 		})
+	}
+}
+
+func TestFilterVirtualInputs(t *testing.T) {
+	er := t.TempDir()
+	if err := os.Mkdir(filepath.Join(er, "existing-dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	execroot.AddFileWithContent(t, filepath.Join(er, "local-virtual-file"), []byte("abc"))
+	execroot.AddFileWithContent(t, filepath.Join(er, "not-a-dir"), nil)
+
+	const abcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad/3"
+	localFile := &command.VirtualInput{Path: "local-virtual-file", Digest: abcDigest}
+	remoteFile := &command.VirtualInput{Path: "remote-virtual-file", Digest: abcDigest}
+	existingDir := &command.VirtualInput{Path: "existing-dir", IsEmptyDirectory: true}
+	inputSpec := &command.InputSpec{VirtualInputs: []*command.VirtualInput{
+		localFile,
+		{Path: "missing-dir", IsEmptyDirectory: true},
+		existingDir,
+		{Path: "not-a-dir", IsEmptyDirectory: true},
+		remoteFile,
+	}}
+	fmc := filemetadata.NewSingleFlightCache()
+	bp := &BasePreprocessor{FileMetadataCache: fmc}
+	bp.Init(Options{ExecRoot: er, Inputs: inputSpec})
+
+	bp.FilterVirtualInputs()
+
+	want := []*command.VirtualInput{localFile, existingDir, remoteFile}
+	if diff := cmp.Diff(want, inputSpec.VirtualInputs); diff != "" {
+		t.Errorf("FilterVirtualInputs() diff (-want +got): %s", diff)
+	}
+	if hits, misses := fmc.GetCacheHits(), fmc.GetCacheMisses(); hits != 0 || misses != 3 {
+		t.Errorf("metadata cache hits/misses = %d/%d, want 0/3 (directory candidates only)", hits, misses)
+	}
+}
+
+func TestFilterVirtualInputsReusesSliceWhenNothingDropped(t *testing.T) {
+	er := t.TempDir()
+	if err := os.Mkdir(filepath.Join(er, "existing-dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []*command.VirtualInput{
+		{Path: "virtual-file", Contents: []byte("virtual")},
+		{Path: "existing-dir", IsEmptyDirectory: true},
+	}
+	inputSpec := &command.InputSpec{VirtualInputs: inputs}
+	bp := &BasePreprocessor{FileMetadataCache: filemetadata.NewSingleFlightCache()}
+	bp.Init(Options{ExecRoot: er, Inputs: inputSpec})
+
+	bp.FilterVirtualInputs()
+
+	got := inputSpec.VirtualInputs
+	if len(got) != len(inputs) || &got[0] != &inputs[0] {
+		t.Error("FilterVirtualInputs() did not reuse the unchanged input slice")
+	}
+}
+
+func TestFilterVirtualInputsDropsMissingDirectoryWithStatCache(t *testing.T) {
+	inputSpec := &command.InputSpec{VirtualInputs: []*command.VirtualInput{
+		{Path: "missing-dir", IsEmptyDirectory: true},
+	}}
+	bp := &BasePreprocessor{FileStatCache: &cache.SingleFlight{}}
+	bp.Init(Options{ExecRoot: t.TempDir(), Inputs: inputSpec})
+
+	bp.FilterVirtualInputs()
+
+	if len(inputSpec.VirtualInputs) != 0 {
+		t.Errorf("FilterVirtualInputs() retained missing directory: %v", inputSpec.VirtualInputs)
 	}
 }
